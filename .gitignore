@@ -1,0 +1,8 @@
+# Ignore large model files and indices
+phobert_final_model/
+*.faiss
+*.pkl
+*.csv
+__pycache__/
+.venv/
+.DS_Store

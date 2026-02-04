@@ -6,13 +6,14 @@ import pickle
 from transformers import AutoModel, AutoTokenizer
 from tqdm import tqdm
 
+
 # ==========================================
 # CONFIGURATION & HYPERPARAMETERS
 # ==========================================
 # Force device to CPU for stability
 DEVICE = 'cpu'
 MODEL_PATH = "./phobert_final_model"
-DATA_PATH = "vnexpress_raw.csv"
+DATA_PATH = "train_phobert.csv"
 OUTPUT_INDEX_FILE = "articles_index.faiss"
 OUTPUT_METADATA_FILE = "articles_metadata.pkl"
 MAX_LENGTH = 224

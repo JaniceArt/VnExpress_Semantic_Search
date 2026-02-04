@@ -2,112 +2,103 @@ import pandas as pd
 import numpy as np
 import torch
 import faiss
+import pickle
+import os
 from transformers import AutoModel, AutoTokenizer
-from tqdm import tqdm
 
 # ==========================================
 # CONFIGURATION
 # ==========================================
 DEVICE = 'cpu'
-ORIGINAL_MODEL_NAME = "vinai/phobert-base"
-TRAINED_MODEL_PATH = "./phobert_final_model"
-TEST_DATA_PATH = "test_phobert.csv"
+MODEL_PATH = "./phobert_final_model"
+INDEX_FILE = "articles_index.faiss"
+METADATA_FILE = "articles_metadata.pkl"
 MAX_LENGTH = 224
-BATCH_SIZE = 16
 
-def get_embeddings_live(model, tokenizer, text_list):
+def load_resources():
     """
-    Computes embeddings from scratch for a given model and list of texts.
+    Load model, tokenizer, faiss index and metadata.
     """
-    all_embeddings = []
-    for i in range(0, len(text_list), BATCH_SIZE):
-        batch_texts = [str(t) for t in text_list[i : i + BATCH_SIZE]]
-        inputs = tokenizer(
-            batch_texts, 
-            return_tensors='pt', 
-            padding=True, 
-            truncation=True, 
-            max_length=MAX_LENGTH
-        ).to(DEVICE)
-        
-        with torch.no_grad():
-            outputs = model(**inputs)
-        
-        # Mean Pooling implementation
-        mask = inputs['attention_mask'].unsqueeze(-1).expand(outputs.last_hidden_state.size()).float()
-        sum_embeddings = torch.sum(outputs.last_hidden_state * mask, 1)
-        sum_mask = torch.clamp(mask.sum(1), min=1e-9)
-        all_embeddings.append((sum_embeddings / sum_mask).numpy())
-        
-    return np.vstack(all_embeddings).astype('float32')
-
-def run_full_evaluation(model_path_or_name, label):
-    """
-    Full pipeline: Load model -> Compute embeddings -> Index -> Search -> Metrics.
-    """
-    print(f"\n[System] Starting full evaluation for: {label}")
+    if not os.path.exists(MODEL_PATH):
+        raise FileNotFoundError(f"Model path not found: {MODEL_PATH}")
     
-    # Load Model and Tokenizer
-    tokenizer = AutoTokenizer.from_pretrained(model_path_or_name)
-    model = AutoModel.from_pretrained(model_path_or_name).to(DEVICE)
+    print("[System] Loading PhoBERT model and FAISS index...")
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
+    model = AutoModel.from_pretrained(MODEL_PATH).to(DEVICE)
     model.eval()
     
-    # Load Test Data
-    df = pd.read_csv(TEST_DATA_PATH)
-    queries = df['query'].tolist()
-    documents = df['positive'].tolist()
+    index = faiss.read_index(INDEX_FILE)
+    with open(METADATA_FILE, 'rb') as f:
+        df = pickle.load(f)
+        
+    return tokenizer, model, index, df
+
+def get_query_embedding(query, tokenizer, model):
+    """
+    Encode input query into a normalized vector.
+    """
+    inputs = tokenizer(
+        query, 
+        return_tensors='pt', 
+        padding=True, 
+        truncation=True, 
+        max_length=MAX_LENGTH
+    ).to(DEVICE)
     
-    # 1. Compute Embeddings from scratch
-    print(f"  - Encoding {len(queries)} queries...")
-    q_embs = get_embeddings_live(model, tokenizer, queries)
-    print(f"  - Encoding {len(documents)} documents...")
-    d_embs = get_embeddings_live(model, tokenizer, documents)
+    with torch.no_grad():
+        outputs = model(**inputs)
     
-    # 2. Normalize
-    faiss.normalize_L2(q_embs)
-    faiss.normalize_L2(d_embs)
+    # Mean Pooling
+    mask = inputs['attention_mask'].unsqueeze(-1).expand(outputs.last_hidden_state.size()).float()
+    sum_embeddings = torch.sum(outputs.last_hidden_state * mask, 1)
+    sum_mask = torch.clamp(mask.sum(1), min=1e-9)
+    embedding = (sum_embeddings / sum_mask).numpy()
     
-    # 3. Build Temporary FAISS Index
-    dimension = d_embs.shape[1]
-    index = faiss.IndexFlatIP(dimension)
-    index.add(d_embs)
+    faiss.normalize_L2(embedding)
+    return embedding
+
+def run_app():
+    """
+    Main application loop for semantic search.
+    """
+    try:
+        tokenizer, model, index, df = load_resources()
+    except Exception as e:
+        print(f"Error loading resources: {e}")
+        return
+
+    print("\n" + "="*50)
+    print("VNEXPRESS SEMANTIC SEARCH INTERFACE")
+    print("="*50)
     
-    # 4. Search (Top 10)
-    distances, indices = index.search(q_embs, 10)
-    
-    # 5. Calculate Metrics
-    precisions, acc1, acc5 = [], 0, 0
-    for i in range(len(queries)):
-        # Correct document for query i is at index i in the document list
-        ranks = np.where(indices[i] == i)[0]
-        if len(ranks) > 0:
-            rank = ranks[0] + 1
-            precisions.append(1.0 / rank)
-            if rank <= 1: acc1 += 1
-            if rank <= 5: acc5 += 1
-        else:
-            precisions.append(0)
+    while True:
+        query = input("\nEnter search query (or 'exit' to quit): ")
+        if query.lower() == 'exit':
+            break
             
-    return np.mean(precisions), (acc1/len(queries)), (acc5/len(queries))
+        if not query.strip():
+            continue
+
+        # 1. Generate embedding for the input query
+        q_emb = get_query_embedding(query, tokenizer, model)
+        
+        # 2. Perform search for Top 5 most similar documents
+        distances, indices = index.search(q_emb, 5)
+        
+        # 3. Display formatted results
+        print(f"\nSearch results for: '{query}'")
+        print("-" * 50)
+        
+        for i, idx in enumerate(indices[0]):
+            score = distances[0][i]
+            # Assumes columns 'query' (title) and 'document' (content) exist in metadata
+            title = df.iloc[idx]['query'] 
+            category = df.iloc[idx]['category']
+            content_snippet = str(df.iloc[idx]['document'])[:200] + "..."
+            
+            print(f"{i+1}. [{category}] {title}")
+            print(f"   Similarity Score: {score:.4f}")
+            print(f"   Content: {content_snippet}\n")
 
 if __name__ == "__main__":
-    # Evaluate Original Model from scratch
-    mAP_o, a1_o, a5_o = run_full_evaluation(ORIGINAL_MODEL_NAME, "Original PhoBERT")
-    
-    # Evaluate Fine-tuned Model from scratch
-    mAP_t, a1_t, a5_t = run_full_evaluation(TRAINED_MODEL_PATH, "Fine-tuned PhoBERT")
-    
-    # Comparison Table
-    results = {
-        "Metric": ["mAP", "Accuracy @ 1", "Accuracy @ 5"],
-        "Original": [f"{mAP_o:.4f}", f"{a1_o*100:.2f}%", f"{a5_o*100:.2f}%"],
-        "Fine-tuned": [f"{mAP_t:.4f}", f"{a1_t*100:.2f}%", f"{a5_t*100:.2f}%"],
-        "Gain": [f"+{mAP_t-mAP_o:.4f}", f"+{(a1_t-a1_o)*100:.2f}%", f"+{(a5_t-a5_o)*100:.2f}%"]
-    }
-    
-    df_results = pd.DataFrame(results)
-    print("\n" + "="*60)
-    print("FINAL COMPARATIVE ANALYSIS (FROM SCRATCH)")
-    print("="*60)
-    print(df_results.to_string(index=False))
-    print("="*60)
+    run_app()
